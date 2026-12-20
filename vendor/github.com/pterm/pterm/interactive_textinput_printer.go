@@ -6,7 +6,6 @@ import (
 	"atomicgo.dev/cursor"
 	"atomicgo.dev/keyboard"
 	"atomicgo.dev/keyboard/keys"
-	"github.com/mattn/go-runewidth"
 
 	"github.com/pterm/pterm/internal"
 )
@@ -17,6 +16,7 @@ var DefaultInteractiveTextInput = InteractiveTextInputPrinter{
 	Delimiter:   ": ",
 	TextStyle:   &ThemeDefault.PrimaryStyle,
 	Mask:        "",
+	SubmitHint:  "[Press tab to submit]",
 }
 
 // InteractiveTextInputPrinter is a printer for interactive select menus.
@@ -28,13 +28,15 @@ type InteractiveTextInputPrinter struct {
 	MultiLine       bool
 	Mask            string
 	OnInterruptFunc func()
+	// SubmitHint is shown after the prompt in multi-line mode, where Enter
+	// inserts a new line instead of submitting. An empty hint is omitted.
+	SubmitHint string
 
 	input         []string
 	cursorXPos    int
 	cursorYPos    int
 	text          string
 	startedTyping bool
-	valueStyle    *Style
 }
 
 // WithDefaultText sets the default text.
@@ -79,6 +81,12 @@ func (p InteractiveTextInputPrinter) WithDelimiter(delimiter string) *Interactiv
 	return &p
 }
 
+// WithSubmitHint sets the hint that tells the user how to submit a multi-line input.
+func (p InteractiveTextInputPrinter) WithSubmitHint(hint string) *InteractiveTextInputPrinter {
+	p.SubmitHint = hint
+	return &p
+}
+
 // Show shows the interactive select menu and returns the selected entry.
 func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 	// should be the first defer statement to make sure it is executed last
@@ -93,29 +101,37 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 	}
 
 	if p.MultiLine {
-		areaText = p.TextStyle.Sprintfln("%s %s %s", text[0], ThemeDefault.SecondaryStyle.Sprint("[Press tab to submit]"), p.Delimiter)
+		prompt := text[0]
+		if p.SubmitHint != "" {
+			prompt += " " + ThemeDefault.SecondaryStyle.Sprint(p.SubmitHint)
+		}
+
+		areaText = p.TextStyle.Sprintfln("%s %s", prompt, p.Delimiter)
 	} else {
 		areaText = p.TextStyle.Sprintf("%s%s", text[0], p.Delimiter)
 	}
 
 	p.text = areaText
-	area := cursor.NewArea()
-	area.Update(areaText)
-	area.StartOfLine()
-
-	if !p.MultiLine {
-		cursor.Right(runewidth.StringWidth(RemoveColorFromString(areaText)))
-	}
 
 	if p.DefaultValue != "" {
-		p.input = append(p.input, Gray(p.DefaultValue))
-		p.updateArea(&area)
+		if p.MultiLine {
+			p.input = append(p.input, strings.Split(p.DefaultValue, "\n")...)
+			p.cursorYPos = len(p.input) - 1
+		} else {
+			p.input = append(p.input, p.DefaultValue)
+		}
+	} else {
+		p.input = []string{""}
 	}
+
+	area := cursor.NewArea()
+	p.updateArea(&area)
 
 	err := keyboard.Listen(func(key keys.Key) (stop bool, err error) {
 		if !p.MultiLine {
 			p.cursorYPos = 0
 		}
+
 		if len(p.input) == 0 {
 			p.input = append(p.input, "")
 		}
@@ -126,22 +142,15 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 				area.Bottom()
 				return true, nil
 			}
+
 		case keys.Enter:
-			if p.DefaultValue != "" && !p.startedTyping {
-				for i := range p.input {
-					p.input[i] = RemoveColorFromString(p.input[i])
-				}
-
-				if p.MultiLine {
-					area.Bottom()
-				}
-				return true, nil
-			}
-
 			if p.MultiLine {
+				p.startedTyping = true
+
 				if key.AltPressed {
 					p.cursorXPos = 0
 				}
+
 				appendAfterY := append([]string{}, p.input[p.cursorYPos+1:]...)
 				appendAfterX := string(append([]rune{}, []rune(p.input[p.cursorYPos])[len([]rune(p.input[p.cursorYPos]))+p.cursorXPos:]...))
 				p.input[p.cursorYPos] = string(append([]rune{}, []rune(p.input[p.cursorYPos])[:len([]rune(p.input[p.cursorYPos]))+p.cursorXPos]...))
@@ -149,27 +158,31 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 				p.input = append(p.input, appendAfterY...)
 				p.cursorYPos++
 				p.cursorXPos = -internal.GetStringMaxWidth(p.input[p.cursorYPos])
+
 				cursor.StartOfLine()
 			} else {
 				return true, nil
 			}
+
 		case keys.RuneKey:
 			if !p.startedTyping {
-				p.input = []string{""}
 				p.startedTyping = true
 			}
+
 			p.input[p.cursorYPos] = string(append([]rune(p.input[p.cursorYPos])[:len([]rune(p.input[p.cursorYPos]))+p.cursorXPos], append([]rune(key.String()), []rune(p.input[p.cursorYPos])[len([]rune(p.input[p.cursorYPos]))+p.cursorXPos:]...)...))
+
 		case keys.Space:
 			if !p.startedTyping {
-				p.input = []string{" "}
 				p.startedTyping = true
 			}
+
 			p.input[p.cursorYPos] = string(append([]rune(p.input[p.cursorYPos])[:len([]rune(p.input[p.cursorYPos]))+p.cursorXPos], append([]rune(" "), []rune(p.input[p.cursorYPos])[len([]rune(p.input[p.cursorYPos]))+p.cursorXPos:]...)...))
+
 		case keys.Backspace:
 			if !p.startedTyping {
-				p.input = []string{""}
 				p.startedTyping = true
 			}
+
 			if len([]rune(p.input[p.cursorYPos]))+p.cursorXPos > 0 {
 				p.input[p.cursorYPos] = string(append([]rune(p.input[p.cursorYPos])[:len([]rune(p.input[p.cursorYPos]))-1+p.cursorXPos], []rune(p.input[p.cursorYPos])[len([]rune(p.input[p.cursorYPos]))+p.cursorXPos:]...))
 			} else if p.cursorYPos > 0 {
@@ -179,12 +192,15 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 				p.cursorXPos = 0
 				p.cursorYPos--
 			}
+
 		case keys.Delete:
 			if !p.startedTyping {
 				p.input = []string{""}
 				p.startedTyping = true
+
 				return false, nil
 			}
+
 			if len([]rune(p.input[p.cursorYPos]))+p.cursorXPos < len([]rune(p.input[p.cursorYPos])) {
 				p.input[p.cursorYPos] = string(append([]rune(p.input[p.cursorYPos])[:len([]rune(p.input[p.cursorYPos]))+p.cursorXPos], []rune(p.input[p.cursorYPos])[len([]rune(p.input[p.cursorYPos]))+p.cursorXPos+1:]...))
 				p.cursorXPos++
@@ -194,31 +210,37 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 				p.input = append(p.input[:p.cursorYPos+1], appendAfterY...)
 				p.cursorXPos = 0
 			}
+
 		case keys.CtrlC:
 			cancel()
 			return true, nil
 		case keys.Down:
+			if !p.MultiLine {
+				return false, nil
+			}
+
 			if !p.startedTyping {
-				p.input = []string{""}
 				p.startedTyping = true
 			}
+
 			if p.cursorYPos+1 < len(p.input) {
-				p.cursorXPos = (internal.GetStringMaxWidth(p.input[p.cursorYPos]) + p.cursorXPos) - internal.GetStringMaxWidth(p.input[p.cursorYPos+1])
-				if p.cursorXPos > 0 {
-					p.cursorXPos = 0
-				}
+				p.cursorXPos = min((internal.GetStringMaxWidth(p.input[p.cursorYPos])+p.cursorXPos)-internal.GetStringMaxWidth(p.input[p.cursorYPos+1]), 0)
+
 				p.cursorYPos++
 			}
+
 		case keys.Up:
+			if !p.MultiLine {
+				return false, nil
+			}
+
 			if !p.startedTyping {
-				p.input = []string{""}
 				p.startedTyping = true
 			}
+
 			if p.cursorYPos > 0 {
-				p.cursorXPos = (internal.GetStringMaxWidth(p.input[p.cursorYPos]) + p.cursorXPos) - internal.GetStringMaxWidth(p.input[p.cursorYPos-1])
-				if p.cursorXPos > 0 {
-					p.cursorXPos = 0
-				}
+				p.cursorXPos = min((internal.GetStringMaxWidth(p.input[p.cursorYPos])+p.cursorXPos)-internal.GetStringMaxWidth(p.input[p.cursorYPos-1]), 0)
+
 				p.cursorYPos--
 			}
 		}
@@ -232,6 +254,7 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 					p.cursorYPos++
 					p.cursorXPos = -internal.GetStringMaxWidth(p.input[p.cursorYPos])
 				}
+
 			case keys.Left:
 				if p.cursorXPos+internal.GetStringMaxWidth(p.input[p.cursorYPos]) > 0 {
 					p.cursorXPos--
@@ -253,25 +276,18 @@ func (p InteractiveTextInputPrinter) Show(text ...string) (string, error) {
 	// Add new line
 	Println()
 
-	for i, s := range p.input {
-		if i < len(p.input)-1 {
-			areaText += s + "\n"
-		} else {
-			areaText += s
-		}
-	}
-
 	if !p.startedTyping {
 		return p.DefaultValue, nil
 	}
 
-	return strings.ReplaceAll(areaText, p.text, ""), nil
+	return strings.Join(p.input, "\n"), nil
 }
 
 func (p InteractiveTextInputPrinter) updateArea(area *cursor.Area) string {
 	if !p.MultiLine {
 		p.cursorYPos = 0
 	}
+
 	areaText := p.text
 
 	for i, s := range p.input {
@@ -294,10 +310,12 @@ func (p InteractiveTextInputPrinter) updateArea(area *cursor.Area) string {
 	area.Top()
 	area.Down(p.cursorYPos + 1)
 	area.StartOfLine()
+
 	if p.MultiLine {
 		cursor.Right(internal.GetStringMaxWidth(p.input[p.cursorYPos]) + p.cursorXPos)
 	} else {
 		cursor.Right(internal.GetStringMaxWidth(areaText) + p.cursorXPos)
 	}
+
 	return areaText
 }
